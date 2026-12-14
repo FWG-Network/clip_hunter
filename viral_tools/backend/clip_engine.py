@@ -178,7 +178,7 @@ _youtube_comment_cache_day = None
 def status():
     return {
         "youtube": bool(env("YOUTUBE_API_KEY")),
-        "tiktok": bool(env("APIFY_TOKEN")),
+        "tiktok": bool(env("APIFY_TOKEN") or env("TIKTOK_COOKIES")),
         "llm": llm_ready(),
         "llm_model": env("LLM_MODEL"),
         "youtube_searches_today": search_counter.value(),
@@ -737,7 +737,7 @@ async def attach_youtube_comments(client, queue, opts, warnings):
     return sum(bool(reply) for reply in replies if not isinstance(reply, BaseException))
 
 
-async def search_tiktok(client, queries, opts):
+async def search_tiktok_apify(client, queries, opts):
     body = {
         "searchQueries": queries,
         "searchSection": "/video",
@@ -755,14 +755,123 @@ async def search_tiktok(client, queries, opts):
     if not isinstance(items, list):
         raise EngineError("TikTok (Apify): unexpected reply", code="bad_reply")
     clips = (tiktok_clip(item, position) for position, item in enumerate(items))
-    return [clip for clip in clips if clip]
+    clips = [clip for clip in clips if clip]
+    return clips, {"raw_count": len(items), "valid_count": len(clips)}
+
+
+async def search_tiktok_search(queries):
+    if not env("TIKTOK_COOKIES"):
+        raise EngineError(
+            "TIKTOK_COOKIES is not configured for Playwright search.",
+            code="tiktok_cookies_missing",
+            status=503,
+        )
+    try:
+        from playwright.sync_api import Error as PlaywrightError
+        from tiktok_search import search_videos
+    except ImportError as exc:
+        raise EngineError(
+            "Playwright is not installed. Install backend requirements and Chromium.",
+            code="playwright_unavailable",
+            status=503,
+        ) from exc
+
+    try:
+        items = await asyncio.to_thread(
+            search_videos, queries, limit=TIKTOK_RESULTS_PER_QUERY * max(1, len(queries))
+        )
+    except (PlaywrightError, RuntimeError, ValueError, OSError, TimeoutError) as exc:
+        raise EngineError(
+            f"TikTok Playwright search failed: {exc}",
+            code="tiktok_playwright_failed",
+        ) from exc
+
+    clips = []
+    for position, item in enumerate(items):
+        created_at = None
+        try:
+            if item.get("createTime") is not None:
+                created_at = datetime.fromtimestamp(
+                    int(item["createTime"]), timezone.utc
+                ).isoformat()
+        except (TypeError, ValueError, OverflowError):
+            pass
+        normalized = {
+            "webVideoUrl": item.get("url"),
+            "text": item.get("title"),
+            "authorMeta": {"name": item.get("author"), "nickName": item.get("author")},
+            "videoMeta": {
+                "coverUrl": item.get("thumbnail"),
+                "duration": item.get("duration"),
+            },
+            "playCount": item.get("views"),
+            "diggCount": item.get("likes"),
+            "commentCount": item.get("comments"),
+            "createTimeISO": created_at,
+            "hashtags": [],
+        }
+        clip = tiktok_clip(normalized, position)
+        if clip:
+            clips.append(clip)
+    return clips, {"valid_count": len(clips)}
+
+
+async def search_tiktok(client, queries, opts, warnings=None):
+    warnings = warnings if warnings is not None else []
+    apify_error = None
+
+    if env("APIFY_TOKEN"):
+        try:
+            clips, _ = await search_tiktok_apify(client, queries, opts)
+        except EngineError as exc:
+            apify_error = exc
+        else:
+            if clips:
+                return clips
+            apify_error = EngineError(
+                "TikTok (Apify) returned no valid videos.", code="empty_results"
+            )
+
+    if not env("TIKTOK_COOKIES"):
+        if apify_error:
+            raise apify_error
+        raise EngineError(
+            "Configure APIFY_TOKEN or TIKTOK_COOKIES to search TikTok.",
+            code="tiktok_not_configured",
+            status=503,
+        )
+
+    if apify_error:
+        warnings.append(warning("tiktok_apify_run", apify_error))
+    warnings.append(warning("tiktok_fallback", "Using TikTok Playwright search."))
+    try:
+        clips, _ = await search_tiktok_search(queries)
+    except EngineError as fallback_error:
+        if apify_error:
+            raise EngineError(
+                f"Apify failed: {apify_error}; Playwright fallback failed: {fallback_error}",
+                code="tiktok_fallback_failed",
+            ) from fallback_error
+        raise
+    if not clips:
+        fallback_error = EngineError(
+            "TikTok Playwright search returned no valid videos.",
+            code="empty_results",
+        )
+        if apify_error:
+            raise EngineError(
+                f"Apify failed: {apify_error}; Playwright fallback failed: {fallback_error}",
+                code="tiktok_fallback_failed",
+            ) from fallback_error
+        raise fallback_error
+    return clips
 
 
 async def gather_clips(client, platforms, plan, opts, warnings, counter):
     jobs = [
         search_youtube(client, plan["youtube_queries"], opts, warnings, counter)
         if platform == "youtube"
-        else search_tiktok(client, plan["tiktok_queries"], opts)
+        else search_tiktok(client, plan["tiktok_queries"], opts, warnings)
         for platform in platforms
     ]
     replies = await asyncio.gather(*jobs, return_exceptions=True)
@@ -963,14 +1072,17 @@ async def run_research(request, *, client=None, now=None, counter=search_counter
         hints.pop("time_window", None)
     opts = {**request, **hints}
 
-    ready = {"youtube": bool(env("YOUTUBE_API_KEY")), "tiktok": bool(env("APIFY_TOKEN"))}
+    ready = {
+        "youtube": bool(env("YOUTUBE_API_KEY")),
+        "tiktok": bool(env("APIFY_TOKEN") or env("TIKTOK_COOKIES")),
+    }
     wanted = list(dict.fromkeys(opts["platforms"]))
     platforms = [name for name in wanted if ready.get(name)]
     warnings = [warning("platform_not_configured", n) for n in wanted if not ready.get(n)]
     if not platforms:
         raise EngineError(
-            "No platform key found. Add YOUTUBE_API_KEY (or APIFY_TOKEN) to "
-            "backend/.env, then restart run.sh.",
+            "No platform key found. Add YOUTUBE_API_KEY, APIFY_TOKEN, or "
+            "TIKTOK_COOKIES, then restart run.sh.",
             code="no_platform", status=400,
         )
     window = WINDOWS[opts["time_window"]]
