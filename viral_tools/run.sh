@@ -47,7 +47,7 @@ if ! kill -0 "$API_PID" 2>/dev/null || ! curl -fs "$STATUS_URL" >/dev/null 2>&1;
 fi
 
 echo "✅ API ready: $(curl -fs "$STATUS_URL")"
-echo "👉 Port 5173 is configured to auto-forward as Public in VS Code."
+echo "👉 Port 5173 is forwarded as Private in VS Code."
 if [ -n "${CODESPACE_NAME:-}" ]; then
   echo "🌐 Codespaces link: https://${CODESPACE_NAME}-5173.app.github.dev"
 fi

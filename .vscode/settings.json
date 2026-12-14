@@ -5,7 +5,7 @@
         "5173": {
             "label": "Clip Hunter",
             "onAutoForward": "openBrowser",
-            "visibility": "public"
+            "visibility": "private"
         }
     }
 }

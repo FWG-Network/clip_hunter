@@ -568,12 +568,10 @@ def youtube_clip(item):
 
 
 def tiktok_clip(item, position):
-    if not isinstance(item, dict):
+    if tiktok_clip_reject_reason(item):
         return None
     url = str(item.get("webVideoUrl") or "")
     match = re.match(r"https://(?:www\.)?tiktok\.com/@[^/?#]+/video/(\d+)", url)
-    if not match:
-        return None
     meta = item.get("videoMeta") or {}
     author = item.get("authorMeta") or {}
     caption = str(item.get("text") or "")
@@ -596,7 +594,17 @@ def tiktok_clip(item, position):
         "comments": to_int(item.get("commentCount")),
         "published_at": item.get("createTimeISO"),
         "search_rank": position % TIKTOK_RESULTS_PER_QUERY,
+        "text_language": str(item.get("textLanguage") or "").lower(),
     }
+
+
+def tiktok_clip_reject_reason(item):
+    if not isinstance(item, dict):
+        return "invalid_url"
+    url = str(item.get("webVideoUrl") or "")
+    if not re.fullmatch(r"https://(?:www\.)?tiktok\.com/@[^/?#]+/video/\d+", url):
+        return "invalid_url"
+    return None
 
 
 async def search_youtube(client, queries, opts, warnings, counter):
@@ -737,18 +745,51 @@ async def attach_youtube_comments(client, queue, opts, warnings):
     return sum(bool(reply) for reply in replies if not isinstance(reply, BaseException))
 
 
-async def search_tiktok_apify(client, queries, opts):
+def clean_tiktok_queries(values):
+    cleaned = []
+    for query in str_list(values, 10, max_len=80):
+        query = query.strip().strip("\"'").strip()
+        if query and query not in cleaned:
+            cleaned.append(query)
+        if len(cleaned) == 2:
+            break
+    return cleaned
+
+
+def build_tiktok_actor_input(queries, opts):
     body = {
-        "searchQueries": queries,
+        "searchQueries": clean_tiktok_queries(queries),
         "searchSection": "/video",
         "resultsPerPage": TIKTOK_RESULTS_PER_QUERY,
+        "maxProfilesPerQuery": 1,
+        "videoSearchSorting": "MOST_RELEVANT",
         "shouldDownloadVideos": False,
     }
     if opts["time_window"] in TIKTOK_WINDOWS:
         body["videoSearchDateFilter"] = TIKTOK_WINDOWS[opts["time_window"]]
+    if opts.get("region"):
+        body["proxyCountryCode"] = opts["region"]
+    return body
+
+
+async def search_tiktok_apify(client, queries, opts):
+    body = build_tiktok_actor_input(queries, opts)
+    if not body["searchQueries"]:
+        raise EngineError("TikTok search requires at least one query.", code="bad_query")
+    max_total_charge_usd = env("TIKTOK_MAX_USD", "0.25")
+    try:
+        max_charge = float(max_total_charge_usd)
+    except ValueError as exc:
+        raise EngineError("TIKTOK_MAX_USD must be a number.", code="bad_config", status=500) from exc
+    if not math.isfinite(max_charge) or not 0 < max_charge <= 0.50:
+        raise EngineError(
+            "TIKTOK_MAX_USD must be greater than 0 and no more than 0.50.",
+            code="bad_config",
+            status=500,
+        )
     items = await request_json(
         client, "POST", TIKTOK_URL, service="TikTok (Apify)", json=body,
-        params={"timeout": 90, "maxTotalChargeUsd": env("TIKTOK_MAX_USD", "0.25")},
+        params={"timeout": 90, "maxTotalChargeUsd": max_total_charge_usd},
         headers={"Authorization": "Bearer " + env("APIFY_TOKEN")},
         timeout=110,
     )
@@ -756,7 +797,12 @@ async def search_tiktok_apify(client, queries, opts):
         raise EngineError("TikTok (Apify): unexpected reply", code="bad_reply")
     clips = (tiktok_clip(item, position) for position, item in enumerate(items))
     clips = [clip for clip in clips if clip]
-    return clips, {"raw_count": len(items), "valid_count": len(clips)}
+    return clips, {
+        "raw_count": len(items),
+        "valid_count": len(clips),
+        "input": body,
+        "maxTotalChargeUsd": max_charge,
+    }
 
 
 async def search_tiktok_search(queries):
@@ -778,7 +824,9 @@ async def search_tiktok_search(queries):
 
     try:
         items = await asyncio.to_thread(
-            search_videos, queries, limit=TIKTOK_RESULTS_PER_QUERY * max(1, len(queries))
+            search_videos,
+            clean_tiktok_queries(queries),
+            limit=TIKTOK_RESULTS_PER_QUERY * max(1, len(queries)),
         )
     except (PlaywrightError, RuntimeError, ValueError, OSError, TimeoutError) as exc:
         raise EngineError(
@@ -808,6 +856,7 @@ async def search_tiktok_search(queries):
             "diggCount": item.get("likes"),
             "commentCount": item.get("comments"),
             "createTimeISO": created_at,
+            "textLanguage": item.get("textLanguage") or "",
             "hashtags": [],
         }
         clip = tiktok_clip(normalized, position)
@@ -819,6 +868,9 @@ async def search_tiktok_search(queries):
 async def search_tiktok(client, queries, opts, warnings=None):
     warnings = warnings if warnings is not None else []
     apify_error = None
+    queries = clean_tiktok_queries(queries)
+    if not queries:
+        raise EngineError("TikTok search requires at least one query.", code="bad_query")
 
     if env("APIFY_TOKEN"):
         try:
@@ -908,6 +960,12 @@ def drop_reason(clip, opts, patterns, cutoff, blocked):
             return "too_old", (clip["published_at"] or "")[:10]
     if opts["min_views"] and (clip["views"] or 0) < opts["min_views"]:
         return "low_views", str(clip["views"] or 0)
+    if opts.get("min_likes", 0) and (clip.get("likes") or 0) < opts["min_likes"]:
+        return "low_likes", str(clip.get("likes") or 0)
+    content_language = str(opts.get("content_language") or "").lower()
+    text_language = str(clip.get("text_language") or "").lower()
+    if content_language and text_language and text_language != content_language:
+        return "language_mismatch", text_language
     word = excluded_word(clip, patterns)
     if word:
         return "excluded_word", word

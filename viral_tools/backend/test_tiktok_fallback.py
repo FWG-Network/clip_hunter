@@ -144,6 +144,21 @@ class TikTokFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diagnostics["maxTotalChargeUsd"], 0.50)
         self.assertEqual(request.await_args.kwargs["params"]["maxTotalChargeUsd"], "0.50")
 
+    async def test_apify_rejects_cost_limit_above_hard_cap(self):
+        opts = {"time_window": "7d", "region": "", "min_likes": 0}
+        with (
+            patch.object(clip_engine, "env", side_effect=lambda name, default="": {
+                "APIFY_TOKEN": "configured",
+                "TIKTOK_MAX_USD": "0.51",
+            }.get(name, default)),
+            patch.object(clip_engine, "request_json", new=AsyncMock()) as request,
+        ):
+            with self.assertRaises(clip_engine.EngineError) as raised:
+                await clip_engine.search_tiktok_apify(object(), ["query"], opts)
+
+        self.assertEqual(raised.exception.code, "bad_config")
+        request.assert_not_awaited()
+
     def test_apify_fixture_hard_filters_and_required_metadata(self):
         fixture_path = Path(__file__).parent / "tests" / "fixtures" / "items.json"
         items = json.loads(fixture_path.read_text(encoding="utf-8"))
@@ -221,6 +236,13 @@ class TikTokFallbackTests(unittest.IsolatedAsyncioTestCase):
             clips[1]["id"]: {"match_score": 62, "viral_score": 80},
         }
         with (
+            patch.object(
+                clip_engine,
+                "env",
+                side_effect=lambda name, default="": {
+                    "APIFY_TOKEN": "configured",
+                }.get(name, default),
+            ),
             patch.object(clip_engine, "make_plan", new=AsyncMock(return_value=plan)),
             patch.object(
                 clip_engine, "gather_clips", new=AsyncMock(return_value=clips)
