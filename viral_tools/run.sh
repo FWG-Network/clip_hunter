@@ -33,6 +33,10 @@ if ! kill -0 "$API_PID" 2>/dev/null || ! curl -fs "$STATUS_URL" >/dev/null 2>&1;
 fi
 
 echo "✅ API ready: $(curl -fs "$STATUS_URL")"
-echo "👉 Open the PORTS tab, then port 5173. Keep the port Private."
+echo "👉 Port 5173 is configured to auto-forward as Public in VS Code."
+if [ -n "${CODESPACE_NAME:-}" ]; then
+  echo "🌐 Codespaces link: https://${CODESPACE_NAME}-5173.app.github.dev"
+fi
+echo "ℹ️ API port $CLIP_API_PORT is not forwarded directly."
 cd web
 npm run dev
