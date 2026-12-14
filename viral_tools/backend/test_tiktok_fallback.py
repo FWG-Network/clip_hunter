@@ -12,58 +12,48 @@ import tiktok_search
 
 
 class TikTokFallbackTests(unittest.IsolatedAsyncioTestCase):
-    async def test_empty_apify_results_trigger_query_search_fallback(self):
-        fallback_clips = [{"id": "tt:123", "title": "matching query result"}]
-        warnings = []
+    async def test_empty_apify_results_do_not_trigger_playwright(self):
         opts = {"time_window": "7d", "region": "", "min_likes": 0}
         with (
             patch.object(clip_engine, "env", side_effect=lambda name, default="": {
                 "APIFY_TOKEN": "configured",
-                "TIKTOK_COOKIES": "configured",
             }.get(name, default)),
             patch.object(
                 clip_engine,
                 "search_tiktok_apify",
                 new=AsyncMock(return_value=([], {"raw_count": 0})),
             ),
-            patch.object(
-                clip_engine,
-                "search_tiktok_search",
-                new=AsyncMock(return_value=(fallback_clips, {"valid_count": 1})),
-            ) as fallback,
+            patch.object(clip_engine, "search_tiktok_search", new=AsyncMock()) as playwright,
         ):
-            result = await clip_engine.search_tiktok(
-                None, ["specific query"], opts, warnings
+            result = await clip_engine.search_tiktok_apify_only(
+                None, ["specific query"], opts
             )
 
-        self.assertEqual(result, fallback_clips)
-        fallback.assert_awaited_once_with(["specific query"])
-        self.assertEqual(
-            [warning["code"] for warning in warnings],
-            ["tiktok_apify_run", "tiktok_fallback"],
-        )
+        self.assertEqual(result, [])
+        playwright.assert_not_awaited()
 
-    async def test_successful_apify_results_do_not_use_fallback(self):
-        apify_clips = [{"id": "tt:456", "title": "Apify result"}]
+    async def test_playwright_selection_never_calls_apify(self):
+        playwright_clips = [{"id": "tt:123", "title": "Playwright result"}]
         opts = {"time_window": "7d", "region": "", "min_likes": 0}
         with (
             patch.object(clip_engine, "env", side_effect=lambda name, default="": {
                 "APIFY_TOKEN": "configured",
                 "TIKTOK_COOKIES": "configured",
             }.get(name, default)),
+            patch.object(clip_engine, "search_tiktok_apify", new=AsyncMock()) as apify,
             patch.object(
                 clip_engine,
-                "search_tiktok_apify",
-                new=AsyncMock(return_value=(apify_clips, {"raw_count": 1, "valid_count": 1})),
-            ),
-            patch.object(clip_engine, "search_tiktok_search", new=AsyncMock()) as fallback,
+                "search_tiktok_search",
+                new=AsyncMock(return_value=(playwright_clips, {"valid_count": 1})),
+            ) as playwright,
         ):
-            result = await clip_engine.search_tiktok(None, ["specific query"], opts, [])
+            result = await clip_engine.search_tiktok_playwright_only(["specific query"])
 
-        self.assertEqual(result, apify_clips)
-        fallback.assert_not_awaited()
+        self.assertEqual(result, playwright_clips)
+        playwright.assert_awaited_once_with(["specific query"])
+        apify.assert_not_awaited()
 
-    async def test_apify_and_fallback_failures_are_reported(self):
+    async def test_apify_failure_does_not_switch_to_playwright(self):
         opts = {"time_window": "7d", "region": "", "min_likes": 0}
         with (
             patch.object(clip_engine, "env", side_effect=lambda name, default="": {
@@ -75,18 +65,15 @@ class TikTokFallbackTests(unittest.IsolatedAsyncioTestCase):
                 "search_tiktok_apify",
                 new=AsyncMock(side_effect=clip_engine.EngineError("Apify unavailable")),
             ),
-            patch.object(
-                clip_engine,
-                "search_tiktok_search",
-                new=AsyncMock(side_effect=clip_engine.EngineError("No search results")),
-            ),
+            patch.object(clip_engine, "search_tiktok_search", new=AsyncMock()) as playwright,
         ):
             with self.assertRaises(clip_engine.EngineError) as raised:
-                await clip_engine.search_tiktok(None, ["specific query"], opts, [])
+                await clip_engine.search_tiktok_apify_only(
+                    None, ["specific query"], opts
+                )
 
-        self.assertEqual(raised.exception.code, "tiktok_fallback_failed")
         self.assertIn("Apify unavailable", str(raised.exception))
-        self.assertIn("No search results", str(raised.exception))
+        playwright.assert_not_awaited()
 
     def test_browser_verification_stops_without_results(self):
         page = type("Page", (), {
@@ -240,7 +227,7 @@ class TikTokFallbackTests(unittest.IsolatedAsyncioTestCase):
                 clip_engine,
                 "env",
                 side_effect=lambda name, default="": {
-                    "APIFY_TOKEN": "configured",
+                    "TIKTOK_COOKIES": "configured",
                 }.get(name, default),
             ),
             patch.object(clip_engine, "make_plan", new=AsyncMock(return_value=plan)),
@@ -264,6 +251,7 @@ class TikTokFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["results"][0]["match_score"], 88)
         self.assertEqual(len(result["rejected"]), 1)
         self.assertEqual(result["rejected"][0]["match_score"], 62)
+        self.assertEqual(result["effective"]["platforms"], ["tiktok_playwright"])
 
 
 if __name__ == "__main__":
