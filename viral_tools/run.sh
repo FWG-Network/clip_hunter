@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export CLIP_API_PORT="${CLIP_API_PORT:-8010}"
+export LLM_BASE_URL="${LLM_BASE_URL:-${LLM_BASH_URL:-}}"
 STATUS_URL="http://127.0.0.1:$CLIP_API_PORT/api/v1/clip-hunter/status"
 
 if [ ! -x .venv/bin/python ]; then python3 -m venv .venv; fi

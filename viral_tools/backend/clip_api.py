@@ -57,6 +57,8 @@ class FeedbackExample(BaseModel):
 class SearchRequest(BaseModel):
     query: str = Field(min_length=2, max_length=300)
     instruction: str = Field("", max_length=2000)
+    profiles: List[str] = Field(default_factory=list, max_length=10)
+    learn_favorites: bool = True
     category: str = Field("auto", max_length=40)
     category_guidance: str = Field("", max_length=600)
     seed_query: str = Field("", max_length=80)

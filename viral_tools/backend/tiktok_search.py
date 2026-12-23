@@ -328,3 +328,115 @@ def fetch_for_you(limit: int = 10, timeout_ms: int = 30000) -> list[dict]:
             "For You feed returned no complete video metadata; no unrelated clips were used"
         )
     return results
+
+
+def normalize_profile(value: str) -> str:
+    value = (value or "").strip()
+    if "tiktok.com/" in value:
+        value = value.split("tiktok.com/", 1)[1].split("?", 1)[0].strip("/")
+    return value.lstrip("@").strip("/")
+
+
+def fetch_profile(profile: str, limit: int = 20, timeout_ms: int = 30000) -> list[dict]:
+    username = normalize_profile(profile)
+    if not username:
+        raise ValueError("A TikTok profile username or URL is required")
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError("Playwright is not installed") from exc
+
+    status = cookie_secret_status()
+    if not status["configured"]:
+        raise RuntimeError("TIKTOK_COOKIES is not configured")
+    if not status["valid"]:
+        raise RuntimeError("TIKTOK_COOKIES is invalid: " + status["error"])
+
+    items: dict[str, dict] = {}
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(locale="en-US", viewport={"width": 1280, "height": 900})
+        context.add_cookies(parse_cookie_secret(os.environ["TIKTOK_COOKIES"]))
+        page = context.new_page()
+
+        def on_response(response):
+            if "/api/post/item_list" not in response.url:
+                return
+            try:
+                payload = response.json()
+            except Exception:
+                return
+            for item in _iter_videos(payload):
+                if item["title"]:
+                    items.setdefault(item["id"], item)
+
+        page.on("response", on_response)
+        try:
+            page.goto(f"https://www.tiktok.com/@{quote(username)}", wait_until="domcontentloaded", timeout=timeout_ms)
+            page.wait_for_timeout(2500)
+            _reject_human_verification(page)
+            for _ in range(5):
+                page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                page.wait_for_timeout(900)
+                if len(items) >= limit:
+                    break
+
+            dom_items = page.evaluate(
+                """
+                () => Array.from(document.querySelectorAll('a[href*="/video/"]')).map((link) => {
+                  const href = link.href;
+                  const match = href.match(/tiktok\\.com\\/@([^/]+)\\/video\\/(\\d+)/);
+                  const card = link.closest('[data-e2e*="item"]') || link.closest('article') || link.parentElement;
+                  const text = card ? String(card.innerText || card.textContent).replace(/\\s+/g, " ").trim() : "";
+                  return match ? { id: match[2], author: match[1], url: href, title: text.slice(0, 220) } : null;
+                }).filter(Boolean)
+                """
+            )
+            for item in dom_items:
+                video_id = str(item.get("id") or "")
+                title = str(item.get("title") or "").strip()
+                if video_id and title and video_id not in items:
+                    items[video_id] = {
+                        "id": video_id,
+                        "url": item["url"],
+                        "title": title,
+                        "author": item.get("author") or username,
+                        "thumbnail": "",
+                        "duration": 0,
+                        "views": 0,
+                        "likes": 0,
+                        "comments": 0,
+                        "createTime": None,
+                    }
+        finally:
+            browser.close()
+
+    results = list(items.values())[:limit]
+    if not results:
+        raise RuntimeError(
+            f"Profile @{username} loaded but returned no complete video metadata"
+        )
+    return results
+
+
+def profile_seed_queries(profiles: list[dict], limit: int = 4) -> list[str]:
+    stop = {
+        "the", "a", "an", "and", "or", "to", "of", "for", "in", "on", "with",
+        "this", "that", "my", "your", "is", "are", "fyp", "foryou", "viral",
+    }
+    phrases: dict[str, int] = {}
+    for profile in profiles:
+        words = re.findall(r"[A-Za-z0-9]+", str(profile.get("title") or "").lower())
+        words = [word for word in words if len(word) > 2 and word not in stop]
+        for index in range(len(words) - 1):
+            phrase = " ".join(words[index:index + 3])
+            phrases[phrase] = phrases.get(phrase, 0) + 1
+
+    ranked = sorted(phrases, key=lambda phrase: (-phrases[phrase], -len(phrase), phrase))
+    queries = []
+    for phrase in ranked:
+        if phrase not in queries:
+            queries.append(phrase)
+        if len(queries) >= limit:
+            break
+    return queries

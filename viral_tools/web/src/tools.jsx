@@ -166,7 +166,7 @@ const DEFAULT_STORE = {
   replyLang: "km",
   filters: {
     timeWindow: "7d", topN: 5, minSeconds: 0, maxSeconds: 60, minScore: 70, minViews: 0,
-    singleClipOnly: true, platforms: ["youtube"], region: "", includeComments: true,
+    singleClipOnly: true, platforms: ["youtube"], region: "", includeComments: true, tiktokProfiles: "", learnFavorites: true,
   },
   briefs: {},
   excludes: {},
@@ -354,6 +354,8 @@ function buildRequest(text, categoryId, store, overrides, ignoreTimeWords) {
     category: cat.id,
     category_guidance: cat.guidance,
     seed_query: cat.seed,
+    profiles: f.tiktokProfiles.split(/[\n,]+/).map((value) => value.trim()).filter(Boolean),
+    learn_favorites: f.learnFavorites,
     instruction: briefOf(store, cat),
     exclude_words: splitWords(excludeOf(store, cat)),
     platforms: f.platforms,
@@ -978,6 +980,28 @@ export default function ClipHunterTools({ apiBase = "/api/v1/clip-hunter" }) {
                   TikTok (Playwright · មិនប្រើ Apify){status?.online && !status.tiktok_playwright ? " · គ្មាន cookies" : ""}
                 </button>
               </div>
+              {filters.platforms.includes("tiktok_playwright") ? (
+                <>
+                  <label className="ch-check">
+                    <input type="checkbox" checked={filters.learnFavorites !== false}
+                      onChange={(e) => setFilter("learnFavorites", e.target.checked)} />
+                    Learn from my Favorites
+                  </label>
+                  {filters.learnFavorites !== false ? (
+                    <p className="ch-meta">
+                      Taste profile: {status?.taste_profile
+                        ? `${status.taste_profile.count} Favorites · tags ${(status.taste_profile.top_tags || []).slice(0, 5).map((x) => x.tag).join(", ") || "none"} · creators ${(status.taste_profile.top_creators || []).slice(0, 5).map((x) => x.creator).join(", ") || "none"}`
+                        : "not cached"}
+                    </p>
+                  ) : null}
+                  <label className="ch-field">
+                    <span className="ch-label">TikTok profile seeds (niche-as-source; comma/newline separated)</span>
+                    <input className="ch-input" value={filters.tiktokProfiles || ""}
+                      onChange={(e) => setFilter("tiktokProfiles", e.target.value)}
+                      placeholder="@githubagent or https://www.tiktok.com/@githubagent" />
+                  </label>
+                </>
+              ) : null}
             </div>
             <div className="ch-grid">
               <label className="ch-field">
